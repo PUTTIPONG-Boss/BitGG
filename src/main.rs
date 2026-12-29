@@ -7,6 +7,8 @@ mod config;
 mod dsp;
 mod dxgi;
 mod engine;
+mod font;
+mod backdrop;
 mod mf;
 mod recorder;
 mod tgui;
@@ -28,7 +30,7 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tgui::{id, pal::*, r, Ui, H, R, W};
+use tgui::{id, pal::*, r, Theme, Ui, H, R, W};
 use win_audio::{Dev, Session};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -84,10 +86,10 @@ enum Tab {
     Setup,
 }
 const TABS: [(Tab, &str); 5] = [
+    (Tab::Clips, "CLIPS"),
     (Tab::Mixer, "MIXER"),
     (Tab::Apps, "APPS"),
     (Tab::Eq, "EQ"),
-    (Tab::Clips, "CLIPS"),
     (Tab::Setup, "SETUP"),
 ];
 const DGREEN_DOT: u32 = 0x008751;
@@ -168,6 +170,9 @@ struct App {
     update_notified: bool,
     update_requested: bool,
     picker: Option<DevPicker>,
+    options_open: bool,
+    /// Windows accepted the acrylic backdrop (GLASS can be shown).
+    glass_ok: bool,
 }
 
 impl App {
@@ -178,7 +183,7 @@ impl App {
             window: None,
             surface: None,
             map: (1, 0, 0),
-            tab: Tab::Mixer,
+            tab: Tab::Clips,
             devs: Vec::new(),
             sessions: Vec::new(),
             routes: HashMap::new(),
@@ -211,6 +216,8 @@ impl App {
             last_update_check: None,
             update_notified: false,
             picker: None,
+            options_open: false,
+            glass_ok: false,
             update_requested: false,
             cfg,
         };
@@ -658,8 +665,7 @@ impl App {
         let max_scroll = opts.len() - rows;
         let wheel = self.ui.wheel_in(panel);
         let scroll = (p.scroll as i32 - wheel).clamp(0, max_scroll as i32) as usize;
-        self.ui.fill(r(x + 2, y + 2, w, h), DGREY); // drop shadow
-        self.ui.boxed(panel, BLACK, YELLOW);
+        self.ui.popup(panel, YELLOW);
         let row_w = w - 4 - if max_scroll > 0 { 5 } else { 0 };
         let mut chosen = None;
         for (i, (value, label)) in opts.iter().enumerate().skip(scroll).take(rows) {
@@ -742,6 +748,12 @@ impl App {
                 }
             }
         }
+        // the engine owns Windows' defaults now (also when they already pointed
+        // at the virtual devices, e.g. after an update from an older build)
+        if (self.ch_live(0) || self.mic_live()) && !self.cfg.audio.defaults_routed {
+            self.cfg.audio.defaults_routed = true;
+            changed = true;
+        }
         if changed {
             self.shared.update(&self.engine_params()); // engine rebuilds its streams
             if self.dirty_since.is_none() {
@@ -754,8 +766,8 @@ impl App {
     /// Safety net: Windows' default output/mic may only be a virtual device while
     /// the engine is forwarding it; otherwise the PC (or the mic) goes silent.
     fn guard_defaults(&mut self, force: bool) {
-        if !force && self.engine.is_some() {
-            return;
+        if !force && (self.engine.is_some() || !self.cfg.audio.defaults_routed) {
+            return; // never override a default the user picked in Windows
         }
         let virt = |a: &App, id: &Option<String>| {
             id.as_ref().map(|i| a.devs.iter().any(|d| &d.id == i && win_audio::is_virtual(&d.name))).unwrap_or(false)
@@ -767,6 +779,10 @@ impl App {
         let mic = self.cfg.audio.mic.input.clone();
         if !mic.is_empty() && virt(self, &win_audio::default_id(false)) {
             win_audio::set_default_device(&mic);
+        }
+        if self.cfg.audio.defaults_routed {
+            self.cfg.audio.defaults_routed = false;
+            self.cfg.save();
         }
     }
 
@@ -872,20 +888,17 @@ impl App {
             self.refresh();
         }
         let _ = ticks;
+        self.sync_layout();
         self.ui.begin();
         // An open list sits on top: the page underneath must not react to the mouse.
-        let picker_was_open = self.picker.is_some();
+        let picker_was_open = self.picker.is_some() || self.options_open;
         let real_input = self.ui.inp;
         if picker_was_open {
             let i = &mut self.ui.inp;
             (i.mx, i.my) = (-1000, -1000);
             (i.down, i.pressed, i.released, i.wheel) = (false, false, false, 0);
         }
-        self.ui.clear(0x10142a);
-        // scanline-ish background stripes
-        for y in (0..H as i32).step_by(4) {
-            self.ui.hline(0, y, W as i32, 0x121830);
-        }
+        self.ui.background();
         self.header();
         match self.tab {
             Tab::Mixer => self.tab_mixer(),
@@ -903,27 +916,30 @@ impl App {
             self.ui.inp.wheel = 0;
         }
         self.device_picker();
-        if let Some(t) = self.ui.tooltip.clone() {
-            let w = t.len() as i32 * 8 + 6;
-            let x = (self.ui.inp.mx + 8).min(W as i32 - w - 1);
-            let y = (self.ui.inp.my + 10).min(H as i32 - 13);
-            self.ui.boxed(r(x, y, w, 12), BLACK, YELLOW);
-            self.ui.text(x + 3, y + 2, &t, YELLOW);
-        }
+        self.options_dialog();
+        self.ui.draw_tooltip();
         self.ui.end();
     }
 
     fn header(&mut self) {
+        let smooth = self.ui.smooth();
         let ui = &mut self.ui;
-        ui.fill(r(0, 0, W as i32, 14), NAVY);
-        ui.hline(0, 14, W as i32, BLUE);
-        // tiny pixel logo
-        ui.text_s(4, 3, "BIT", ORANGE);
-        ui.text_s(28, 3, "GG", YELLOW);
-        // version from Cargo.toml, tiny, bottom-aligned with the logo
         const VERSION: &str = concat!("v", env!("CARGO_PKG_VERSION"));
-        ui.text_tiny(48, 7, VERSION, BLACK); // shadow
-        ui.text_tiny(47, 6, VERSION, LGREY);
+        if smooth {
+            ui.text_s(6, 3, "BitGG", WHITE);
+            let lw = ui.text_w("BitGG");
+            ui.text_tiny(6 + lw + 8, 4, VERSION, DGREY);
+            ui.hline(0, 31, W as i32, DGREY);
+        } else {
+            ui.fill(r(0, 0, W as i32, 14), NAVY);
+            ui.hline(0, 14, W as i32, BLUE);
+            // tiny pixel logo
+            ui.text_s(4, 3, "BIT", ORANGE);
+            ui.text_s(28, 3, "GG", YELLOW);
+            // version from Cargo.toml, tiny, bottom-aligned with the logo
+            ui.text_tiny(48, 7, VERSION, BLACK); // shadow
+            ui.text_tiny(47, 6, VERSION, LGREY);
+        }
         self.update_badge();
         let ui = &mut self.ui;
         let rec_on = self.rec.as_ref().map(|r| r.alive()).unwrap_or(false);
@@ -931,18 +947,33 @@ impl App {
             let blink = (ui.frame / 10) % 2 == 0;
             let is_rec = matches!(self.rec.as_ref().map(|r| &r.mode), Some(Mode::Record(_)));
             if blink || !is_rec {
-                ui.fill(r(W as i32 - 60, 4, 6, 6), if is_rec { RED } else { GREEN });
+                ui.dot(r(W as i32 - 60, 4, 6, 6), if is_rec { RED } else { GREEN });
             }
             ui.text(W as i32 - 52, 3, if is_rec { "REC" } else { "BUF" }, WHITE);
         }
         let eng = self.cfg.audio.engine_on;
-        ui.fill(r(W as i32 - 22, 4, 6, 6), if eng { GREEN } else { DGREY });
+        ui.dot(r(W as i32 - 22, 4, 6, 6), if eng { GREEN } else { DGREY });
         ui.tip(r(W as i32 - 24, 0, 24, 14), "AUDIO ENGINE");
-        let mut x = 52;
+        let mut x = if smooth { 4 } else { 52 };
         for (t, name) in TABS {
+            let sel = self.tab == t;
+            if smooth {
+                // text tabs, the open one underlined
+                let tw = self.ui.text_w(name);
+                let q = r(x, 17, tw + 14, 14);
+                let hov = q.has(self.ui.inp.mx, self.ui.inp.my);
+                self.ui.text_c(q, name, if sel || hov { WHITE } else { LGREY });
+                if sel {
+                    self.ui.fill(r(q.x + 4, 30, q.w - 8, 1), BLUE);
+                }
+                if self.ui.clicked_in(q) {
+                    self.tab = t;
+                }
+                x += q.w + 2;
+                continue;
+            }
             let w = name.len() as i32 * 8 + 10;
             let q = r(x, 17, w, 13);
-            let sel = self.tab == t;
             let hov = q.has(self.ui.inp.mx, self.ui.inp.my);
             self.ui.boxed(q, if sel { BLUE } else { BLACK }, if sel || hov { BLUE } else { DGREY });
             self.ui.text_c(q, name, if sel { BLACK } else if hov { BLUE } else { LGREY });
@@ -950,6 +981,94 @@ impl App {
                 self.tab = t;
             }
             x += w + 3;
+        }
+        // where the theme (and future app-wide settings) live
+        let q = r(W as i32 - 66, 17, 62, 13);
+        if self.ui.button(q, "OPTIONS", BLUE) {
+            self.options_open = true;
+        }
+        self.ui.tip(q, "THEME AND LOOK");
+    }
+
+    /// Pick the theme and the buffer scale that fits the window.
+    fn sync_layout(&mut self) {
+        let theme = self.effective_theme();
+        let scale = match &self.window {
+            Some(w) => {
+                let sz = w.inner_size();
+                ((sz.width as usize / W).min(sz.height as usize / H)).max(1) as i32
+            }
+            None => 3, // screenshots
+        };
+        self.ui.set_layout(theme, scale);
+    }
+
+    /// GLASS needs Windows 11's acrylic; elsewhere it falls back to MODERN.
+    fn effective_theme(&self) -> Theme {
+        match Theme::from_key(&self.cfg.theme) {
+            Theme::Glass if self.window.is_some() && !self.glass_ok => Theme::Modern,
+            t => t,
+        }
+    }
+
+    /// Title bar and backdrop for the theme: dark title bar for MODERN/GLASS,
+    /// blurred acrylic behind GLASS.
+    fn apply_window_theme(&mut self) {
+        let theme = Theme::from_key(&self.cfg.theme);
+        let Some(w) = self.window.clone() else { return };
+        w.set_theme(if theme.smooth() { Some(winit::window::Theme::Dark) } else { None });
+        self.glass_ok = backdrop::set_acrylic(&w, theme == Theme::Glass);
+        self.force_present = true;
+        w.request_redraw();
+    }
+
+    fn set_theme(&mut self, t: Theme) {
+        if self.cfg.theme == t.key() {
+            return;
+        }
+        self.cfg.theme = t.key().to_string();
+        self.apply_window_theme();
+        self.cfg.save();
+    }
+
+    /// OPTIONS: app-wide look. A small dialog over the page.
+    fn options_dialog(&mut self) {
+        if !self.options_open {
+            return;
+        }
+        let q = r(60, 52, 280, 150);
+        self.ui.popup(q, BLUE);
+        self.ui.text_s(q.x + 8, q.y + 7, "OPTIONS", WHITE);
+        self.ui.text(q.x + 8, q.y + 24, "THEME", LGREY);
+        let cur = Theme::from_key(&self.cfg.theme);
+        let mut pick = None;
+        for (i, t) in Theme::ALL.iter().enumerate() {
+            let c = r(q.x + 8 + i as i32 * 89, q.y + 36, 85, 78);
+            let sel = *t == cur;
+            let hov = c.has(self.ui.inp.mx, self.ui.inp.my);
+            self.ui.boxed(c, if hov { NAVY } else { BLACK }, if sel { BLUE } else { DGREY });
+            theme_preview(&mut self.ui, *t, r(c.x + 5, c.y + 5, c.w - 10, 44));
+            self.ui.text_c(r(c.x, c.y + 52, c.w, 10), t.label(), if sel { WHITE } else { LGREY });
+            let note = match t {
+                Theme::Pixel => "RETRO PIXELS",
+                Theme::Modern => "CLEAN DARK",
+                Theme::Glass => "SEE-THROUGH BLUR",
+            };
+            self.ui.text_c_fit(r(c.x, c.y + 64, c.w, 10), note, DGREY);
+            if self.ui.clicked_in(c) {
+                pick = Some(*t);
+            }
+        }
+        if cur == Theme::Glass && self.window.is_some() && !self.glass_ok {
+            self.ui.text_fit(q.x + 8, q.y + 120, "GLASS NEEDS WINDOWS 11", 20, ORANGE);
+        }
+        let close = r(q.x + q.w - 62, q.y + q.h - 19, 54, 13);
+        let closed = self.ui.button(close, "CLOSE", BLUE);
+        if let Some(t) = pick {
+            self.set_theme(t);
+        }
+        if closed || (self.ui.inp.released && !self.ui.clicked_in(q)) {
+            self.options_open = false;
         }
     }
 
@@ -1034,12 +1153,14 @@ impl App {
             self.set_engine(on);
         }
         let stuck: Vec<String> = self.sessions.iter().filter(|s| self.needs_restart(s)).map(|s| s.name.clone()).collect();
-        if self.sonar_running {
+        // Sonar and BitGG's engine would both process the sound; with the
+        // engine off BitGG leaves the audio alone, so GG is fine
+        if self.sonar_running && self.cfg.audio.engine_on {
             self.ui.text_s(6, 228, "QUIT GG SONAR FIRST (DOUBLE AUDIO)", ORANGE);
         } else if !stuck.is_empty() {
-            let msg = format!("RESTART {} TO USE MIXER", if stuck.len() == 1 { stuck[0].to_uppercase() } else { format!("{} APPS", stuck.len()) });
+            let msg = format!("RESTART {} TO USE MIXER", if stuck.len() == 1 { stuck[0].clone() } else { format!("{} APPS", stuck.len()) });
             self.ui.text_fit(6, 228, &msg, 48, ORANGE);
-            self.ui.tip(r(0, 224, W as i32, 12), &format!("STILL ON OLD DEVICE: {}", stuck.join(", ").to_uppercase()));
+            self.ui.tip(r(0, 224, W as i32, 12), &format!("STILL ON OLD DEVICE: {}", stuck.join(", ")));
         }
         if changed {
             self.dirty();
@@ -1199,24 +1320,20 @@ impl App {
             self.ui.text(fx(f) + 2, g.y + g.h - 10, l, DGREY);
         }
         let eq = if self.eq_ch < 4 { self.cfg.audio.ch[self.eq_ch].eq.clone() } else { self.cfg.audio.mic.eq.clone() };
-        let mut prev: Option<i32> = None;
-        for px in 0..(g.w - 4) {
-            let f = 20.0 * 10f32.powf(3.0 * px as f32 / (g.w - 4) as f32);
-            let db = dsp::response_db(&eq, f).clamp(-15.0, 15.0);
-            let y = fy(db);
-            let x = g.x + 2 + px;
-            let y0 = prev.unwrap_or(y);
-            let (a, b) = if y0 < y { (y0, y) } else { (y, y0) };
-            self.ui.vline(x, a, b - a + 1, if eq.on { col } else { DGREY });
-            prev = Some(y);
-        }
+        let pts: Vec<(i32, f32)> = (0..(g.w - 4))
+            .map(|px| {
+                let f = 20.0 * 10f32.powf(3.0 * px as f32 / (g.w - 4) as f32);
+                let db = dsp::response_db(&eq, f).clamp(-15.0, 15.0);
+                (g.x + 2 + px, (g.y + g.h / 2) as f32 - db / 15.0 * (g.h / 2 - 3) as f32)
+            })
+            .collect();
+        self.ui.curve(&pts, if eq.on { col } else { DGREY });
         // band handles
         for (i, b) in eq.bands.iter().enumerate() {
             let x = fx(b.freq);
             let y = fy(b.gain_db.clamp(-15.0, 15.0));
             let c = if i == self.eq_band { WHITE } else if b.on { col } else { DGREY };
-            self.ui.boxed(r(x - 3, y - 3, 7, 7), BLACK, c);
-            self.ui.put(x, y, c);
+            self.ui.handle(x, y, c);
         }
         // drag on graph moves the selected band
         let gid = id("eqgraph", self.eq_ch);
@@ -1507,7 +1624,7 @@ impl App {
             folder.clone()
         };
         self.ui.text(70, 190, &shown, WHITE);
-        self.ui.tip(r(70, 188, 324, 11), &folder.to_uppercase());
+        self.ui.tip(r(70, 188, 324, 11), &folder);
         // recent clips
         self.ui.text_s(6, 203, "RECENT", WHITE);
         let clips = self.clips.clone();
@@ -1660,10 +1777,10 @@ impl App {
             update::State::UpToDate => format!("UP TO DATE (V{})", update::current()),
             update::State::Downloading(v) => format!("DOWNLOADING {}", v.to_uppercase()),
             update::State::Ready { version, .. } => format!("{} READY", version.to_uppercase()),
-            update::State::Error(e) => format!("UPDATE: {}", e.to_uppercase()),
+            update::State::Error(e) => format!("UPDATE: {e}"),
         };
         self.ui.text_fit(218, 220, &st, 22, if st.contains("READY") { GREEN } else { DGREY });
-        if self.sonar_running {
+        if self.sonar_running && self.cfg.audio.engine_on {
             self.ui.text_s(6, 231, "GG SONAR RUNNING: QUIT GG FIRST", ORANGE);
         }
         if changed {
@@ -1749,7 +1866,7 @@ impl App {
             }
             update::State::Ready { version, .. } => {
                 let label = format!("UPDATE {}", version.to_uppercase());
-                let w = label.len() as i32 * 8 + 8;
+                let w = self.ui.text_w(&label) + 8;
                 let q = r(78, 1, w, 12);
                 // solid pill so it can't be missed: green/yellow blink, white on hover
                 let blink = (self.ui.frame / 8) % 2 == 0;
@@ -1879,7 +1996,10 @@ impl ApplicationHandler<UserEv> for App {
             .with_inner_size(LogicalSize::new((W as u32 * s) as f64, (H as u32 * s) as f64))
             .with_min_inner_size(LogicalSize::new(W as f64, H as f64))
             // main thread is MTA for Core Audio; OLE drag&drop would need STA
-            .with_drag_and_drop(false);
+            .with_drag_and_drop(false)
+            // per-pixel alpha, so GLASS can let the acrylic backdrop through;
+            // every other theme draws fully opaque pixels
+            .with_transparent(true);
         let attrs = match winit::window::Icon::from_resource(1, None) {
             Ok(i) => attrs.with_window_icon(Some(i.clone())).with_taskbar_icon(Some(i)),
             Err(_) => attrs,
@@ -1888,6 +2008,7 @@ impl ApplicationHandler<UserEv> for App {
         let ctx = softbuffer::Context::new(win.clone()).expect("softbuffer ctx");
         self.surface = Some(softbuffer::Surface::new(&ctx, win.clone()).expect("surface"));
         self.window = Some(win);
+        self.apply_window_theme();
         if self.start_hidden {
             self.hide_to_tray();
         }
@@ -1954,6 +2075,7 @@ impl ApplicationHandler<UserEv> for App {
                     && event.logical_key == winit::keyboard::Key::Named(winit::keyboard::NamedKey::Escape) =>
             {
                 self.picker = None;
+                self.options_open = false;
                 redraw(self);
             }
             WindowEvent::MouseWheel { delta, .. } => {
@@ -1997,6 +2119,56 @@ impl ApplicationHandler<UserEv> for App {
     }
 }
 
+
+/// A thumbnail of a theme for OPTIONS, drawn with exact colours so every
+/// theme looks like itself whatever theme is active.
+fn theme_preview(ui: &mut Ui, t: Theme, q: R) {
+    match t {
+        Theme::Pixel => {
+            ui.fill_raw(q, 0x10142a);
+            for y in (q.y..q.y + q.h).step_by(4) {
+                ui.fill_raw(r(q.x, y, q.w, 1), 0x121830);
+            }
+            ui.fill_raw(r(q.x, q.y, q.w, 7), NAVY);
+            ui.fill_raw(r(q.x, q.y + 7, q.w, 1), BLUE);
+            ui.fill_raw(r(q.x + 3, q.y + 2, 8, 3), ORANGE);
+            ui.fill_raw(r(q.x + 12, q.y + 2, 6, 3), YELLOW);
+            for (i, c) in [GREEN, BLUE, PINK].iter().enumerate() {
+                let x = q.x + 6 + i as i32 * 22;
+                ui.fill_raw(r(x, q.y + 12, 16, 28), 0x0a0d1c);
+                ui.fill_raw(r(x, q.y + 12, 16, 4), *c);
+                for k in 0..(4 + i as i32 * 2) {
+                    ui.fill_raw(r(x + 4, q.y + 37 - k * 3, 8, 2), *c);
+                }
+            }
+        }
+        Theme::Modern | Theme::Glass => {
+            if t == Theme::Modern {
+                ui.fill_raw(q, 0x141416);
+            } else {
+                // a blurred, colourful desktop seen through the window
+                for i in 0..q.w {
+                    let f = i as f32 / q.w as f32;
+                    let c = ((40.0 + 60.0 * f) as u32) << 16 | ((50.0 + 30.0 * (1.0 - f)) as u32) << 8 | (110.0 + 60.0 * (1.0 - f)) as u32;
+                    ui.fill_raw(r(q.x + i, q.y, 1, q.h), c);
+                }
+            }
+            let panel = if t == Theme::Modern { 0x1b1b1e } else { 0x4a4f78 };
+            let line = if t == Theme::Modern { 0x8a8a92 } else { 0xd8daf0 };
+            ui.fill_raw(r(q.x + 3, q.y + 3, 16, 2), 0xededf0);
+            ui.fill_raw(r(q.x + 3, q.y + 8, q.w - 6, 1), if t == Theme::Modern { 0x36363c } else { 0x8a8fc0 });
+            for (i, c) in [0x45c97a, 0x4a9eff, 0xe46aa6].iter().enumerate() {
+                let x = q.x + 6 + i as i32 * 22;
+                ui.fill_raw(r(x, q.y + 12, 16, 28), panel);
+                ui.fill_raw(r(x + 3, q.y + 15, 8, 1), line);
+                ui.fill_raw(r(x + 7, q.y + 19, 2, 18), if t == Theme::Modern { 0x2c2c31 } else { 0x6a6f98 });
+                let top = q.y + 31 - i as i32 * 5;
+                ui.fill_raw(r(x + 7, top, 2, q.y + 37 - top), *c);
+                ui.fill_raw(r(x + 6, top - 1, 4, 3), 0xededf0);
+            }
+        }
+    }
+}
 
 fn write_bmp(path: &std::path::Path, px: &[u32], w: usize, h: usize, s: usize) {
     let (ow, oh) = (w * s, h * s);
@@ -2048,7 +2220,8 @@ fn selftest(out: &std::path::Path, rec_secs: u64) {
         app.tab = t;
         app.ui.inp.mx = -10;
         app.draw();
-        write_bmp(&out.join(format!("tab_{}.bmp", name.to_lowercase())), &app.ui.px, W, H, 2);
+        let s = if app.ui.smooth() { 1 } else { 2 };
+        write_bmp(&out.join(format!("tab_{}.bmp", name.to_lowercase())), &app.ui.snapshot(), app.ui.bw, app.ui.bh, s);
     }
     println!("== ui shots written to {}", out.display());
     if rec_secs > 0 {
@@ -2259,10 +2432,11 @@ fn vadtest() {
 /// README screenshots: renders tabs with a demo config, so no personal paths,
 /// device or program names end up in the docs. CLIPS shows a real running
 /// replay buffer (5 s, kept in RAM only, never saved).
-fn screenshots(out: &std::path::Path) {
+fn screenshots(out: &std::path::Path, theme: &str) {
     const DEMO_DIR: &str = r"C:\Users\you\Videos\BitGG";
     let _ = std::fs::create_dir_all(out);
     let mut cfg = Config::default();
+    cfg.theme = theme.to_string();
     cfg.clips.folder = DEMO_DIR.into();
     cfg.clips.save_key = "CTRL+ALT+S".into();
     cfg.clips.replay_secs = 60;
@@ -2278,7 +2452,8 @@ fn screenshots(out: &std::path::Path) {
         app.slow_refresh = Instant::now();
         app.ui.inp.mx = -10;
         app.draw();
-        write_bmp(&out.join(format!("{name}.bmp")), &app.ui.px, W, H, 2);
+        let s = if app.ui.smooth() { 1 } else { 2 };
+        write_bmp(&out.join(format!("{name}.bmp")), &app.ui.snapshot(), app.ui.bw, app.ui.bh, s);
     };
     shoot(&mut app, Tab::Mixer, "mixer");
     app.eq_ch = 0;
@@ -2288,6 +2463,10 @@ fn screenshots(out: &std::path::Path) {
     std::thread::sleep(Duration::from_secs(5));
     shoot(&mut app, Tab::Clips, "clips");
     app.rec = None;
+    shoot(&mut app, Tab::Setup, "setup");
+    app.options_open = true;
+    shoot(&mut app, Tab::Clips, "options");
+    app.options_open = false;
     println!("screenshots written to {}", out.display());
 }
 
@@ -2740,7 +2919,7 @@ fn main() {
         return;
     }
     if args.get(1).map(|s| s == "--screenshots").unwrap_or(false) {
-        screenshots(std::path::Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("screenshots")));
+        screenshots(std::path::Path::new(args.get(2).map(|s| s.as_str()).unwrap_or("screenshots")), args.get(3).map(|s| s.as_str()).unwrap_or("8bit"));
         return;
     }
     if args.get(1).map(|s| s == "--vads").unwrap_or(false) {
@@ -2900,7 +3079,9 @@ fn main() {
         return;
     }
     // one BitGG at a time: a second launch (e.g. the shortcut) just reopens it
-    unsafe {
+    // (BITGG_DEV_INSTANCE: a development build next to the installed one)
+    if std::env::var_os("BITGG_DEV_INSTANCE").is_none() {
+        unsafe {
         use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
         let m = windows::Win32::System::Threading::CreateMutexW(None, true, windows::core::w!("BitGG-single-instance"));
         if m.is_ok() && GetLastError() == ERROR_ALREADY_EXISTS {
@@ -2910,6 +3091,7 @@ fn main() {
         if let Ok(h) = m {
             SINGLE_INSTANCE.store(h.0 as isize, std::sync::atomic::Ordering::Release);
         }
+    }
     }
     update::cleanup(); // remove BitGG.exe.old / .new left by a previous update
     let start_hidden = args.iter().any(|a| a == "--tray");
