@@ -84,10 +84,10 @@ enum Tab {
     Setup,
 }
 const TABS: [(Tab, &str); 5] = [
+    (Tab::Clips, "CLIPS"),
     (Tab::Mixer, "MIXER"),
     (Tab::Apps, "APPS"),
     (Tab::Eq, "EQ"),
-    (Tab::Clips, "CLIPS"),
     (Tab::Setup, "SETUP"),
 ];
 const DGREEN_DOT: u32 = 0x008751;
@@ -178,7 +178,7 @@ impl App {
             window: None,
             surface: None,
             map: (1, 0, 0),
-            tab: Tab::Mixer,
+            tab: Tab::Clips,
             devs: Vec::new(),
             sessions: Vec::new(),
             routes: HashMap::new(),
@@ -742,6 +742,12 @@ impl App {
                 }
             }
         }
+        // the engine owns Windows' defaults now (also when they already pointed
+        // at the virtual devices, e.g. after an update from an older build)
+        if (self.ch_live(0) || self.mic_live()) && !self.cfg.audio.defaults_routed {
+            self.cfg.audio.defaults_routed = true;
+            changed = true;
+        }
         if changed {
             self.shared.update(&self.engine_params()); // engine rebuilds its streams
             if self.dirty_since.is_none() {
@@ -754,8 +760,8 @@ impl App {
     /// Safety net: Windows' default output/mic may only be a virtual device while
     /// the engine is forwarding it; otherwise the PC (or the mic) goes silent.
     fn guard_defaults(&mut self, force: bool) {
-        if !force && self.engine.is_some() {
-            return;
+        if !force && (self.engine.is_some() || !self.cfg.audio.defaults_routed) {
+            return; // never override a default the user picked in Windows
         }
         let virt = |a: &App, id: &Option<String>| {
             id.as_ref().map(|i| a.devs.iter().any(|d| &d.id == i && win_audio::is_virtual(&d.name))).unwrap_or(false)
@@ -767,6 +773,10 @@ impl App {
         let mic = self.cfg.audio.mic.input.clone();
         if !mic.is_empty() && virt(self, &win_audio::default_id(false)) {
             win_audio::set_default_device(&mic);
+        }
+        if self.cfg.audio.defaults_routed {
+            self.cfg.audio.defaults_routed = false;
+            self.cfg.save();
         }
     }
 
@@ -1034,7 +1044,9 @@ impl App {
             self.set_engine(on);
         }
         let stuck: Vec<String> = self.sessions.iter().filter(|s| self.needs_restart(s)).map(|s| s.name.clone()).collect();
-        if self.sonar_running {
+        // Sonar and BitGG's engine would both process the sound; with the
+        // engine off BitGG leaves the audio alone, so GG is fine
+        if self.sonar_running && self.cfg.audio.engine_on {
             self.ui.text_s(6, 228, "QUIT GG SONAR FIRST (DOUBLE AUDIO)", ORANGE);
         } else if !stuck.is_empty() {
             let msg = format!("RESTART {} TO USE MIXER", if stuck.len() == 1 { stuck[0].to_uppercase() } else { format!("{} APPS", stuck.len()) });
@@ -1663,7 +1675,7 @@ impl App {
             update::State::Error(e) => format!("UPDATE: {}", e.to_uppercase()),
         };
         self.ui.text_fit(218, 220, &st, 22, if st.contains("READY") { GREEN } else { DGREY });
-        if self.sonar_running {
+        if self.sonar_running && self.cfg.audio.engine_on {
             self.ui.text_s(6, 231, "GG SONAR RUNNING: QUIT GG FIRST", ORANGE);
         }
         if changed {
