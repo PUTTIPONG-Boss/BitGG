@@ -181,6 +181,9 @@ pub struct Config {
     /// true = never contact GitHub for updates (default: check)
     #[serde(default)]
     pub update_check_off: bool,
+    /// "8bit" (default), "modern" or "glass".
+    #[serde(default)]
+    pub theme: String,
 }
 
 pub fn dir() -> PathBuf {
