@@ -67,6 +67,11 @@ pub struct Audio {
     /// Re-enable Sonar's virtual devices at startup when GG isn't running.
     #[serde(default)]
     pub auto_vads: bool,
+    /// BitGG pointed Windows' default output/mic at a virtual device (engine
+    /// routing). Only then may it point them back: a default the user chose
+    /// themselves (GG Sonar, VB-Cable...) is never touched.
+    #[serde(default)]
+    pub defaults_routed: bool,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -88,6 +93,7 @@ impl Default for Audio {
             mic: Mic::default(),
             apps: BTreeMap::new(),
             auto_vads: false,
+            defaults_routed: false,
         }
     }
 }
