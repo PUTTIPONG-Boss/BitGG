@@ -33,8 +33,11 @@ pub fn set_acrylic(w: &Window, on: bool) -> bool {
         )
         .is_ok();
         // the backdrop is drawn behind the frame; extend it over the client area
-        let m = if on && ok { -1 } else { 0 };
-        let margins = MARGINS { cxLeftWidth: m, cxRightWidth: m, cyTopHeight: m, cyBottomHeight: m };
+        // BitGG has no system title bar: grow the sheet up from the bottom
+        // edge instead of using -1 (whole window), which would make DWM paint
+        // its own caption buttons over the custom ones
+        let m = if on && ok { 1 << 15 } else { 0 };
+        let margins = MARGINS { cxLeftWidth: 0, cxRightWidth: 0, cyTopHeight: 0, cyBottomHeight: m };
         let _ = DwmExtendFrameIntoClientArea(h, &margins);
         on && ok
     }
