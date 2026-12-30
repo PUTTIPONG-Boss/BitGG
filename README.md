@@ -61,7 +61,7 @@ BitGG does not obfuscate or pack its binary, sends no data about you (its only n
 - **ChatMix:** one slider to balance game vs. chat.
 - **Mic:** noise gate + EQ.
 - **Headset battery in the taskbar:** with a SteelSeries Arctis Nova 5 / 5X dongle plugged in, a second tray icon shows the battery % under a small headset (blue while charging, red at 20% or less). Read straight from the dongle, no GG needed.
-- **Themes:** **OPTIONS** (top right) switches between **8-BIT** (retro pixel art), **MODERN** (clean dark, Segoe UI) and **GLASS** (see-through blurred acrylic, Windows 11). The choice is saved.
+- **Themes:** **OPTIONS** (top right) switches between **8-BIT** (retro pixel art), **MODERN** (clean dark, Segoe UI) and **GLASS** (see-through blurred acrylic, Windows 11). The choice is saved. BitGG draws its own title bar in the chosen style: drag it to move, double-click to maximize, right-click for the window menu.
 - **Two modes, automatic:**
   - **DSP** (green dot) — when a channel points at a *virtual audio device* (Sonar's VADs or e.g. VB-Cable), audio is routed through it and fully processed (EQ, gate, mix).
   - **DIRECT** (purple dot) — when there is no virtual device, the fader simply scales the real volume of the apps you assigned. No EQ, but it always works with zero setup.

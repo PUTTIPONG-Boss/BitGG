@@ -37,7 +37,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{StartCause, ElementState, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
 use winit::platform::windows::{IconExtWindows, WindowAttributesExtWindows};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorIcon, ResizeDirection, Window, WindowId};
 
 /// "Clip saved" sound you can hear inside a game. Uses Moments' own sound
 /// when GG is installed, otherwise the Windows default beep.
@@ -173,6 +173,14 @@ struct App {
     options_open: bool,
     /// Windows accepted the acrylic backdrop (GLASS can be shown).
     glass_ok: bool,
+    /// Custom title bar: the cursor is over empty title-bar space (drag to move).
+    title_drag: bool,
+    last_title_click: Option<Instant>,
+    /// Left button went down on the title bar here; moving starts a window drag.
+    title_press: Option<(f64, f64)>,
+    /// Cursor in window pixels and the edge under it (resize).
+    cursor_px: (f64, f64),
+    resize_dir: Option<ResizeDirection>,
 }
 
 impl App {
@@ -218,6 +226,11 @@ impl App {
             picker: None,
             options_open: false,
             glass_ok: false,
+            title_drag: false,
+            last_title_click: None,
+            title_press: None,
+            cursor_px: (0.0, 0.0),
+            resize_dir: None,
             update_requested: false,
             cfg,
         };
@@ -940,20 +953,23 @@ impl App {
             ui.text_tiny(48, 7, VERSION, BLACK); // shadow
             ui.text_tiny(47, 6, VERSION, LGREY);
         }
-        self.update_badge();
+        let badge = self.update_badge();
+        let caption = self.caption_buttons();
+        let (mx, my) = (self.ui.inp.mx, self.ui.inp.my);
+        self.title_drag = my <= TITLE_H && !caption && !badge.map(|b| b.has(mx, my)).unwrap_or(false);
         let ui = &mut self.ui;
         let rec_on = self.rec.as_ref().map(|r| r.alive()).unwrap_or(false);
         if rec_on {
             let blink = (ui.frame / 10) % 2 == 0;
             let is_rec = matches!(self.rec.as_ref().map(|r| &r.mode), Some(Mode::Record(_)));
             if blink || !is_rec {
-                ui.dot(r(W as i32 - 60, 4, 6, 6), if is_rec { RED } else { GREEN });
+                ui.dot(r(W as i32 - 96, 4, 6, 6), if is_rec { RED } else { GREEN });
             }
-            ui.text(W as i32 - 52, 3, if is_rec { "REC" } else { "BUF" }, WHITE);
+            ui.text(W as i32 - 88, 3, if is_rec { "REC" } else { "BUF" }, WHITE);
         }
         let eng = self.cfg.audio.engine_on;
-        ui.dot(r(W as i32 - 22, 4, 6, 6), if eng { GREEN } else { DGREY });
-        ui.tip(r(W as i32 - 24, 0, 24, 14), "AUDIO ENGINE");
+        ui.dot(r(W as i32 - 54, 4, 6, 6), if eng { GREEN } else { DGREY });
+        ui.tip(r(W as i32 - 56, 0, 14, 14), "AUDIO ENGINE");
         let mut x = if smooth { 4 } else { 52 };
         for (t, name) in TABS {
             let sel = self.tab == t;
@@ -988,6 +1004,76 @@ impl App {
             self.options_open = true;
         }
         self.ui.tip(q, "THEME AND LOOK");
+    }
+
+    /// BitGG draws its own title bar: minimise and close at the top right,
+    /// styled per theme. Returns true while the cursor is over one of them.
+    fn caption_buttons(&mut self) -> bool {
+        let smooth = self.ui.smooth();
+        let (mx, my) = (self.ui.inp.mx, self.ui.inp.my);
+        let mut over = false;
+        for (i, close) in [(1, false), (0, true)] {
+            let q = r(W as i32 - CAP_W * (i + 1), 0, CAP_W, TITLE_H);
+            let hov = q.has(mx, my) || (close && my < 0 && mx >= q.x);
+            over |= hov;
+            if hov {
+                let bg = if close { RED } else if smooth { DGREY } else { BLUE };
+                self.ui.fill(q, bg);
+            }
+            let fg = if hov { WHITE } else { LGREY };
+            let (cx, cy) = (q.x + q.w / 2, q.y + q.h / 2);
+            if close {
+                if smooth {
+                    let d: Vec<(i32, f32)> = (-3..=3).map(|k| (cx + k, (cy + k) as f32)).collect();
+                    let e: Vec<(i32, f32)> = (-3..=3).map(|k| (cx + k, (cy - k) as f32)).collect();
+                    self.ui.curve(&d, fg);
+                    self.ui.curve(&e, fg);
+                } else {
+                    for k in -2..=2 {
+                        self.ui.put(cx + k, cy + k, fg);
+                        self.ui.put(cx + k, cy - k, fg);
+                    }
+                }
+            } else {
+                self.ui.hline(cx - 3, cy, 7, fg);
+            }
+            if hov && self.ui.inp.released && !self.ui.inp.down {
+                if let Some(w) = self.window.clone() {
+                    if close {
+                        self.hide_to_tray();
+                    } else {
+                        w.set_minimized(true);
+                    }
+                }
+            }
+            self.ui.tip(q, if close { "CLOSE TO TRAY" } else { "MINIMIZE TO TRAY" });
+        }
+        over
+    }
+
+    /// The window edge under the cursor (no system frame, so BitGG resizes itself).
+    fn edge_at(&self, x: f64, y: f64) -> Option<ResizeDirection> {
+        let w = self.window.as_ref()?;
+        if w.is_maximized() {
+            return None;
+        }
+        let sz = w.inner_size();
+        let b = 6.0 * w.scale_factor();
+        // thin at the top, where the title bar is
+        let (l, t) = (x < b, y < 3.0 * w.scale_factor());
+        let (rr, bt) = (x > sz.width as f64 - b, y > sz.height as f64 - b);
+        use ResizeDirection::*;
+        Some(match (l, t, rr, bt) {
+            (true, true, _, _) => NorthWest,
+            (_, true, true, _) => NorthEast,
+            (true, _, _, true) => SouthWest,
+            (_, _, true, true) => SouthEast,
+            (true, ..) => West,
+            (_, true, ..) => North,
+            (_, _, true, _) => East,
+            (_, _, _, true) => South,
+            _ => return None,
+        })
     }
 
     /// Pick the theme and the buffer scale that fits the window.
@@ -1858,11 +1944,12 @@ impl App {
     }
 
     /// Header: "UPDATE vX.Y.Z" button once a verified download is ready.
-    fn update_badge(&mut self) {
+    fn update_badge(&mut self) -> Option<R> {
         let st = self.update.lock().unwrap().clone();
         match st {
             update::State::Downloading(v) => {
                 self.ui.text_tiny(78, 6, &format!("GET {v}"), YELLOW);
+                None
             }
             update::State::Ready { version, .. } => {
                 let label = format!("UPDATE {}", version.to_uppercase());
@@ -1882,8 +1969,9 @@ impl App {
                     self.update_requested = true;
                 }
                 self.ui.tip(q, "RESTART TO UPDATE (SETTINGS ARE KEPT)");
+                Some(q)
             }
-            _ => {}
+            _ => None,
         }
     }
 
@@ -1985,6 +2073,10 @@ fn recent_clips(folder: &str) -> Vec<std::path::PathBuf> {
     v.into_iter().map(|x| x.1).collect()
 }
 
+/// Custom title bar: height of the draggable top row and caption button width.
+const TITLE_H: i32 = 14;
+const CAP_W: i32 = 18;
+
 impl ApplicationHandler<UserEv> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -1999,7 +2091,12 @@ impl ApplicationHandler<UserEv> for App {
             .with_drag_and_drop(false)
             // per-pixel alpha, so GLASS can let the acrylic backdrop through;
             // every other theme draws fully opaque pixels
-            .with_transparent(true);
+            .with_transparent(true)
+            // BitGG draws its own title bar (caption buttons in the header);
+            // keep Windows' shadow and Windows 11's rounded corners
+            .with_decorations(false)
+            .with_undecorated_shadow(true)
+            .with_corner_preference(winit::platform::windows::CornerPreference::Round);
         let attrs = match winit::window::Icon::from_resource(1, None) {
             Ok(i) => attrs.with_window_icon(Some(i.clone())).with_taskbar_icon(Some(i)),
             Err(_) => attrs,
@@ -2058,12 +2155,54 @@ impl ApplicationHandler<UserEv> for App {
             }
             WindowEvent::Occluded(o) => self.visible = !o,
             WindowEvent::CursorMoved { position, .. } => {
+                self.cursor_px = (position.x, position.y);
+                if let Some((px, py)) = self.title_press {
+                    if (position.x - px).abs() + (position.y - py).abs() > 4.0 {
+                        self.title_press = None;
+                        self.last_title_click = None;
+                        if let Some(w) = self.window.clone() {
+                            let _ = w.drag_window();
+                        }
+                        return;
+                    }
+                }
+                let dir = self.edge_at(position.x, position.y);
+                if dir != self.resize_dir {
+                    self.resize_dir = dir;
+                    if let Some(w) = &self.window {
+                        w.set_cursor(dir.map(CursorIcon::from).unwrap_or(CursorIcon::Default));
+                    }
+                }
                 let (s, ox, oy) = self.map;
                 self.ui.inp.mx = ((position.x as i32 - ox as i32) / s as i32).clamp(-1, W as i32);
                 self.ui.inp.my = ((position.y as i32 - oy as i32) / s as i32).clamp(-1, H as i32);
                 redraw(self);
             }
+            WindowEvent::MouseInput { state: ElementState::Pressed, button: MouseButton::Left, .. }
+                if self.resize_dir.is_some() || (self.title_drag && !self.options_open && self.picker.is_none()) =>
+            {
+                let Some(w) = self.window.clone() else { return };
+                if let Some(d) = self.resize_dir {
+                    let _ = w.drag_resize_window(d);
+                    // the resize loop swallows the release; don't leave the button "down"
+                    self.ui.inp.down = false;
+                } else if self.last_title_click.map(|t| t.elapsed() < Duration::from_millis(500)).unwrap_or(false) {
+                    self.last_title_click = None;
+                    w.set_maximized(!w.is_maximized());
+                } else {
+                    // the drag starts once the mouse moves, so a double-click
+                    // still arrives as two clicks
+                    self.last_title_click = Some(Instant::now());
+                    self.title_press = Some(self.cursor_px);
+                }
+            }
+            WindowEvent::MouseInput { state: ElementState::Released, button: MouseButton::Right, .. } if self.title_drag => {
+                if let Some(w) = &self.window {
+                    w.show_window_menu(winit::dpi::PhysicalPosition::new(self.cursor_px.0, self.cursor_px.1));
+                }
+            }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                self.title_press = None;
                 let down = state == ElementState::Pressed;
                 self.ui.inp.pressed = down;
                 self.ui.inp.released = !down;
